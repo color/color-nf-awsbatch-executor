@@ -69,4 +69,52 @@ class BatchReportTest extends Specification {
         BatchReport.estimate([startedAt: 1000L]) == null
         new BatchReport(directory, 'resumed-session').summary(true).attempts == 0
     }
+
+    def 'events retain prior evidence and never bill task-only decisions'() {
+        given:
+        def report = new BatchReport(directory, 'session')
+        def attempt = [jobId: 'job', backendAttempt: 1, taskKey: 'flow:process:1', attempt: 1, market: 'SPOT']
+
+        when:
+        report.record([eventType: 'decision', retryDecision: 'TERMINATE', reason: 'SUBMISSION_ERROR'])
+        report.record(attempt + [status: 'FAILED', failure: 'INFRASTRUCTURE', retryDecision: 'RETRY', allocatedMemoryMiB: 2048])
+        report.record(attempt + [status: 'RUNNING', failure: 'ORDINARY', allocatedMemoryMiB: null])
+        def events = Files.readAllLines(directory.resolve('tiered-batch-attempts.jsonl')).collect { new JsonSlurper().parseText(it) }
+
+        then:
+        events*.sequence == [1, 2, 3]
+        events.every { it.schemaVersion == 2 && it.launchId == report.launchId && it.observedAt }
+        report.summary(true).attempts == 1
+        report.attempts['job:1'].status == 'FAILED'
+        report.attempts['job:1'].failure == 'INFRASTRUCTURE'
+        report.attempts['job:1'].allocatedMemoryMiB == 2048
+    }
+
+    def 'workflow interruption preserves queued attempts and restores the shutdown thread interrupt'() {
+        given:
+        def report = new BatchReport(directory, 'session')
+        def timeline = new AttemptTimeline(null, report)
+        def worker = AttemptTimeline.pool('test', 1)
+        worker.execute({
+            timeline.emit([eventType: 'lifecycle', taskKey: 'task:1', attempt: 1,
+                           jobId: 'job', backendAttempt: 1, market: 'SPOT'])
+        } as Runnable)
+
+        when:
+        Thread.currentThread().interrupt()
+        timeline.finish(null, timeline.drain(worker, 1), 0)
+        boolean restored = Thread.interrupted()
+
+        then:
+        restored
+        def summary = new JsonSlurper().parse(directory.resolve('tiered-batch-summary.json').toFile())
+        summary.complete
+        summary.attempts == 1
+        Files.readAllLines(directory.resolve('tiered-batch-attempts.jsonl')).collect {
+            new JsonSlurper().parseText(it).eventType
+        } == ['lifecycle', 'finalization']
+
+        cleanup:
+        Thread.interrupted()
+    }
 }

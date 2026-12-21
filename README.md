@@ -43,7 +43,7 @@ installed `nf-amazon` plugin through its declared plugin dependency.
 ```groovy
 plugins {
     id 'nf-amazon@3.9.1'
-    id 'color-nf-awsbatch-executor@0.3.1'
+    id 'color-nf-awsbatch-executor@0.4.0'
 }
 
 process {
@@ -182,18 +182,37 @@ Reporting also works with `process.executor = 'awsbatch'` and `tieredAwsBatch.en
 loading this plugin does not change the upstream executor's retry policy. Reporting is opt-in
 and independent of queue validation. The plugin contains no Slack or Color dependencies.
 
-`tiered-batch-attempts.jsonl` is an append-only stream of upsert snapshots. Deduplicate by
-`launchId`, `jobId`, and `backendAttempt` when consuming it. It records logical process/index,
-Nextflow attempt, Batch job/attempt, queue/region, ECS and EC2 identity, market, timestamps,
-requested resources, failure classification, observed rate, and estimated allocated cost.
+`tiered-batch-attempts.jsonl` uses schema version 2. Each line is an event, replacing
+the v1 snapshots. The summary remains schema version 1. Deduplicate events by
+`(launchId, sequence)`, group tasks by `(launchId, taskKey)`, and merge non-null
+attempt fields by `(launchId, jobId, backendAttempt)`. Keep events without a job ID
+at task or launch scope. Never count them as executions.
+
+- `launch` identifies the invocation, Nextflow session and run name.
+- `lifecycle` records trace status, task ID, Nextflow attempt and timestamps in
+  epoch milliseconds. Cached tasks have no new job. A Nextflow failure can follow
+  Batch success, including an exit code of zero with missing outputs.
+- `decision` records the tiered policy verdict, counters, thresholds and remaining
+  budgets. RETRY and FALLBACK express intent. A later SUBMITTED event confirms
+  that Batch accepted the replacement. Submission errors can lack a known job ID
+  and budget information. Built-in Batch has no tiered policy verdict.
+- `enrichment` adds Batch status, host, pricing and cost. Preserve terminal status
+  and policy decisions across late updates. `requestedVcpus` and `requestedMemoryMiB`
+  come from Nextflow. `allocatedVcpus` and `allocatedMemoryMiB` come from Batch
+  container requirements, with legacy fields as fallback. These are reservations.
+  Trace peak RSS, when available, is in bytes.
+- `finalization` reports writer drops and incomplete lookups. A complete stream
+  can still lack prices or instance metadata. Abrupt termination may omit this event.
+
 It contains no command, environment, output, or failure diagnostic content.
 `tiered-batch-summary.json` aggregates attempts, interruptions, actual Spot resubmissions,
 infrastructure/application retries, on-demand executions/fallbacks, distinct hosts, tier runtimes,
 and estimated compute cost per logical task, EC2 host, and launch. Three interruptions normally
 mean two Spot resubmissions and one on-demand fallback. Built-in Batch retries are counted too.
 
-Each attempt costs runtime hours × observed Linux hourly rate ×
-`min(1, mean(requested vCPU / host vCPU, requested memory / host memory))`.
+Each estimate uses Batch reservations where available and falls back to requested
+resources per dimension. Cost is runtime hours × observed Linux hourly rate ×
+`min(1, mean(task vCPU / host vCPU, task memory / host memory))`.
 Spot uses the effective AZ price at attempt start; on-demand uses the current public Linux
 shared-tenancy rate. This is an allocation estimate, not billed EC2 cost. It excludes idle host
 capacity, leader, storage, network, discounts and billing minimums. It does not charge each small
@@ -209,7 +228,7 @@ Pricing requests use us-east-1 while compute metadata uses `aws.region` and the 
 credential provider. Metadata is captured at task start to preserve identities before interruption,
 with another snapshot at completion. Read requests have five-second timeouts and run on a separate
 worker. Reports are checkpointed during the run and finalized on normal/error flow completion;
-shutdown waits at most 30 seconds for collection. Missing metadata/prices or collection failures
+shutdown waits up to 30 seconds for collection and 10 seconds for the ledger writer. Missing metadata/prices or collection failures
 produce incomplete coverage and never change scheduling. A forced process kill may leave only
 the ledger/latest partial checkpoint. Collect the report files with workflow logs. Exact billed
 cost can later be reconciled using AWS CUR/Split Cost Allocation Data and the saved resource IDs.

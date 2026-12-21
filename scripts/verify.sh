@@ -35,6 +35,31 @@ for scenario in success isolation ordinary-first final-failure final-host missin
 import json, sys
 with open(sys.argv[1]) as source: summary = json.load(source)
 assert summary['complete'] is True, summary
+from pathlib import Path
+ledger = Path(sys.argv[1]).with_name('tiered-batch-attempts.jsonl')
+events = [json.loads(line) for line in ledger.read_text().splitlines()]
+assert events[0]['eventType'] == 'launch' and events[0]['runName']
+assert events[-1]['eventType'] == 'finalization' and events[-1]['complete']
+assert sum(e['eventType'] == 'finalization' for e in events) == 1
+assert all(e['schemaVersion'] == 2 and e['sequence'] == i and e['launchId'] == summary['launchId']
+           for i, e in enumerate(events, 1))
+task = [e for e in events if e.get('taskKey') == 'taskA:1']
+decisions = [e for e in task if e['eventType'] == 'decision']
+assert decisions, task
+if sys.argv[2] == 'lost-response':
+    assert decisions[-1]['reason'] == 'SUBMISSION_ERROR' and not decisions[-1].get('jobId')
+if sys.argv[2] == 'missing-output':
+    assert decisions[-1]['reason'] == 'POST_BATCH_FAILURE' and decisions[-1]['retryDecision'] == 'TERMINATE'
+    assert any(e.get('status') == 'SUCCEEDED' and e.get('nextflowStatus') == 'FAILED' for e in task)
+if sys.argv[2] == 'ordinary-only':
+    assert decisions[-1]['retryDecision'] == 'TERMINATE' and decisions[-1]['remaining']['ordinary'] == 0
+if sys.argv[2] == 'success':
+    assert [e['retryDecision'] for e in decisions] == ['RETRY', 'RETRY', 'FALLBACK']
+    assert [e['remaining']['interruptions'] for e in decisions] == [2, 1, 0]
+    assert decisions[-1]['nextQueue'] == 'fixture-demand'
+    completed = [e for e in task if e.get('phase') == 'COMPLETE']
+    assert len({e['nextflowTaskId'] for e in completed}) == 4
+    assert all(e['allocatedVcpus'] == 1 and e['allocatedMemoryMiB'] == 1024 for e in completed)
 if sys.argv[2] == 'success':
     assert summary['spotInterruptions'] == 3, summary
     assert summary['spotRetries'] == 2, summary

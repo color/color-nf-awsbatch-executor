@@ -26,6 +26,16 @@ class TieredRetryPolicy {
         return tier(state) == Tier.ON_DEMAND ? config.queueMappings.get(state.spotQueue) : state.spotQueue
     }
 
+    Map decision(State state) {
+        def used = [interruptions: state.interruptions, infrastructure: state.infrastructureFailures, ordinary: state.ordinaryFailures]
+        def limits = [interruptions: config.interruptionThreshold, infrastructure: config.infrastructureFailureThreshold,
+                      ordinary: config.ordinaryRetryAllowance]
+        return [retryDecision: state.terminal ? 'TERMINATE' : tier(state) == Tier.ON_DEMAND ? 'FALLBACK' : 'RETRY',
+                nextTier: state.terminal ? null : tier(state).name(), nextQueue: state.terminal ? null : queue(state),
+                counters: used, thresholds: limits,
+                remaining: limits.collectEntries { key, limit -> [(key): Math.max(0, limit - used[key])] }]
+    }
+
     State fail(State state, Tier submittedTier, BatchFailureClassifier.Failure failure) {
         if (state.terminal)
             return state

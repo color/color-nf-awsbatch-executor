@@ -22,12 +22,36 @@ class TieredBatchTaskHandler extends AwsBatchTaskHandler {
     private final String selectedQueue
     private final BatchSubmissionPlugin submissionPlugin
     private JobDetail observedJob
+    JobDetail getReportedJob() { observedJob }
+    private final nextflow.Session reportingSession
     BatchFailureClassifier.Failure reportedFailure
     TieredRetryPolicy.Tier getReportedTier() { tier }
     private boolean failureRecorded
+    TieredRetryPolicy.State submittedState
+
+    protected Map decisionIdentity() {
+        [eventType: 'decision', taskKey: taskKey, nextflowTaskId: task.id.toString(), attempt: task.config.attempt,
+         queue: selectedQueue, market: tier.name()]
+    }
+
+    Map validationDecision() {
+        // Core accounts for a post-execution failure at prepare(). Project from the
+        // original immutable state because a replacement may already be running.
+        def state = retryStates.policy.fail(submittedState, tier, BatchFailureClassifier.Failure.ORDINARY)
+        decisionIdentity() + retryStates.policy.decision(state) + [jobId: getJobId(), backendAttempt: 1,
+            failure: 'ORDINARY', evidence: 'NEXTFLOW', reason: 'POST_BATCH_FAILURE']
+    }
+
+    protected Map failureDecision(TieredRetryPolicy.State state, BatchFailureClassifier.Failure classification, String evidence) {
+        decisionIdentity() + retryStates.policy.decision(state) + [jobId: getJobId(), backendAttempt: 1,
+            failure: classification.name(), classifierVersion: 1, evidence: evidence,
+            reason: tier == TieredRetryPolicy.Tier.ON_DEMAND ? 'FINAL_ATTEMPT' : classification.name()]
+    }
+
 
     TieredBatchTaskHandler(TaskRun task, TieredBatchExecutor executor, TaskRetryStateStore retryStates, String taskKey, TieredRetryPolicy.Tier tier, String queue) {
         super(task, executor)
+        reportingSession = executor.session
         this.retryStates = retryStates
         this.taskKey = taskKey
         this.tier = tier
@@ -59,7 +83,10 @@ class TieredBatchTaskHandler extends AwsBatchTaskHandler {
             log.info "[tiered-awsbatch] task=${taskKey}; job=${getJobId()}; tier=${tier}; queue=${selectedQueue}"
         }
         catch (RuntimeException error) {
-            throw new ProcessUnrecoverableException('AWS Batch submission failed or has an unknown outcome; inspect accepted jobs before resuming. Automatic resubmission is disabled.', error)
+            AttemptTimeline.publish(reportingSession) {
+                decisionIdentity() + [retryDecision: 'TERMINATE', reason: 'SUBMISSION_ERROR']
+            }
+            throw new ProcessUnrecoverableException('AWS Batch submission failed after any throttling retries or has an unknown outcome; inspect accepted jobs before resuming. Further automatic resubmission is disabled.', error)
         }
     }
 
@@ -78,11 +105,16 @@ class TieredBatchTaskHandler extends AwsBatchTaskHandler {
         def classification = task.error instanceof ProcessUnrecoverableException ?
             BatchFailureClassifier.Failure.UNRECOVERABLE :
             BatchFailureClassifier.classify(observedJob, tier == TieredRetryPolicy.Tier.SPOT)
+        def initialClassification = classification
         if (classification == BatchFailureClassifier.Failure.ORDINARY)
             classification = BatchFailureClassifier.classify(observedJob, tier == TieredRetryPolicy.Tier.SPOT, failureDiagnostics())
         reportedFailure = classification
         def state = retryStates.failed(taskKey, getJobId(), tier, classification)
         log.info "[tiered-awsbatch] task=${taskKey}; job=${getJobId()}; classification=${classification}; interruptions=${state.interruptions}; infrastructureFailures=${state.infrastructureFailures}; ordinaryFailures=${state.ordinaryFailures}; reason=${observedJob?.statusReason()}"
+        AttemptTimeline.publish(reportingSession) {
+            failureDecision(state, classification, initialClassification != classification ? 'TRANSFER_DIAGNOSTICS' :
+                task.error instanceof ProcessUnrecoverableException ? 'NEXTFLOW' : 'BATCH')
+        }
         if (state.terminal) {
             task.config.put('errorStrategy', 'terminate')
             task.error = new ProcessUnrecoverableException("Tiered retry allowance exhausted: ${task.error?.message ?: observedJob?.statusReason()}", task.error)

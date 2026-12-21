@@ -91,7 +91,7 @@ class FakeBatch {
         }
         if (!exitCode)
             task.workDir.resolve('.exitcode').toFile().text = '0'
-        def container = ContainerDetail.builder().exitCode(exitCode).build()
+        def container = ContainerDetail.builder().resourceRequirements(request.containerOverrides().resourceRequirements()).vcpus(1).exitCode(exitCode).build()
         jobs.put(jobId, JobDetail.builder().jobId(jobId).jobName(request.jobName()).jobQueue(request.jobQueue())
             .startedAt(1000L).stoppedAt(3601000L).status(exitCode ? 'FAILED' : 'SUCCEEDED').statusReason(reason).container(container)
             .attempts(AttemptDetail.builder().statusReason(reason).container(AttemptContainerDetail.builder().exitCode(exitCode).build()).build()).build())

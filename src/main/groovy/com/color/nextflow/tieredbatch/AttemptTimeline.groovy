@@ -49,20 +49,40 @@ class AttemptTimeline {
         catch (RejectedExecutionException ignored) { dropped.incrementAndGet() }
     }
 
+    // Nextflow may interrupt the shutdown thread when a workflow fails. Defer
+    // propagation until both queues have drained and the final files are closed.
+    private boolean interrupted
+
+    boolean drain(ExecutorService pool, int seconds) {
+        pool.shutdown()
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(seconds)
+        while (!pool.isTerminated()) {
+            long remaining = deadline - System.nanoTime()
+            if (remaining <= 0) return false
+            try {
+                return pool.awaitTermination(remaining, TimeUnit.NANOSECONDS)
+            }
+            catch (InterruptedException ignored) { interrupted = true }
+        }
+        return true
+    }
+
     void finish(Session session, boolean drained, int missing) {
         active.remove(session)
-        writer.shutdown()
         try {
-            if (!writer.awaitTermination(10, TimeUnit.SECONDS)) {
+            if (!drain(writer, 10)) {
                 log.warn 'Attempt ledger incomplete at shutdown'
                 return
             }
+            if (Thread.interrupted()) interrupted = true
             boolean complete = drained && dropped.get() == 0 && !missing
             report.record([eventType: 'finalization', enrichmentDrained: drained, incompleteLookups: missing,
                            droppedEvents: dropped.get(), complete: complete])
             report.writeSummary(complete)
         }
-        catch (InterruptedException ignored) { Thread.currentThread().interrupt() }
         catch (Exception error) { log.warn "Unable to finalize AWS Batch reporting: ${error.class.simpleName}" }
+        finally {
+            if (interrupted) Thread.currentThread().interrupt()
+        }
     }
 }

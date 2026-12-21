@@ -6,7 +6,6 @@ import java.time.Duration
 import java.util.concurrent.atomic.AtomicInteger
 import software.amazon.awssdk.awscore.AwsRequestOverrideConfiguration
 import software.amazon.awssdk.services.batch.model.ContainerDetail
-import java.util.concurrent.TimeUnit
 import nextflow.Session
 import nextflow.cloud.aws.batch.AwsBatchTaskHandler
 import nextflow.processor.TaskHandler
@@ -130,10 +129,7 @@ class BatchReportingObserver implements TraceObserver {
 
     @Override synchronized void onFlowComplete() {
         if (worker.isShutdown()) return
-        worker.shutdown()
-        boolean drained = false
-        try { drained = worker.awaitTermination(30, TimeUnit.SECONDS) }
-        catch (InterruptedException error) { Thread.currentThread().interrupt() }
+        boolean drained = timeline.drain(worker, 30)
         if (!drained) worker.shutdownNow()
         timeline.finish(session, drained, missing.get())
         if (drained) {

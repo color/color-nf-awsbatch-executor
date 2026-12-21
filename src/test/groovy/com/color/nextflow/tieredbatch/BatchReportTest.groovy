@@ -89,4 +89,32 @@ class BatchReportTest extends Specification {
         report.attempts['job:1'].failure == 'INFRASTRUCTURE'
         report.attempts['job:1'].allocatedMemoryMiB == 2048
     }
+
+    def 'workflow interruption preserves queued attempts and restores the shutdown thread interrupt'() {
+        given:
+        def report = new BatchReport(directory, 'session')
+        def timeline = new AttemptTimeline(null, report)
+        def worker = AttemptTimeline.pool('test', 1)
+        worker.execute({
+            timeline.emit([eventType: 'lifecycle', taskKey: 'task:1', attempt: 1,
+                           jobId: 'job', backendAttempt: 1, market: 'SPOT'])
+        } as Runnable)
+
+        when:
+        Thread.currentThread().interrupt()
+        timeline.finish(null, timeline.drain(worker, 1), 0)
+        boolean restored = Thread.interrupted()
+
+        then:
+        restored
+        def summary = new JsonSlurper().parse(directory.resolve('tiered-batch-summary.json').toFile())
+        summary.complete
+        summary.attempts == 1
+        Files.readAllLines(directory.resolve('tiered-batch-attempts.jsonl')).collect {
+            new JsonSlurper().parseText(it).eventType
+        } == ['lifecycle', 'finalization']
+
+        cleanup:
+        Thread.interrupted()
+    }
 }

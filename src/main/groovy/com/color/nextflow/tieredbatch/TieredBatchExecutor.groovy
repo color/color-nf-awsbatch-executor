@@ -47,7 +47,9 @@ class TieredBatchExecutor extends AwsBatchExecutor {
         def tier = retryStates.policy.tier(state)
         if (tier == TieredRetryPolicy.Tier.ON_DEMAND)
             task.config.put('errorStrategy', 'terminate')
-        return newTaskHandler(task, key, tier, retryStates.policy.queue(state))
+        def handler = newTaskHandler(task, key, tier, retryStates.policy.queue(state))
+        handler.submittedState = state
+        return handler
     }
 
     protected TieredBatchTaskHandler newTaskHandler(TaskRun task, String key, TieredRetryPolicy.Tier tier, String queue) {

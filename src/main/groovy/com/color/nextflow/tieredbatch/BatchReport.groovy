@@ -12,6 +12,8 @@ class BatchReport {
     private final Path directory
     private final String sessionId
     private long lastSnapshot
+    private long sequence
+    String runName
 
     BatchReport(Path directory, String sessionId) {
         this.directory = directory
@@ -19,11 +21,18 @@ class BatchReport {
     }
 
     synchronized void record(Map attempt) {
-        String key = "${attempt.jobId}:${attempt.backendAttempt}"
-        attempts.put(key, (attempts.get(key) ?: [:]) + attempt)
-        Files.writeString(directory.resolve('tiered-batch-attempts.jsonl'), JsonOutput.toJson(
-            [schemaVersion: 1, launchId: launchId, sessionId: sessionId] + attempts.get(key)) + '\n',
+        def event = attempt + [schemaVersion: 2, launchId: launchId, sessionId: sessionId,
+            runName: runName, sequence: ++sequence, observedAt: attempt.observedAt ?: java.time.Instant.now().toString(),
+            eventType: attempt.eventType ?: 'enrichment', nextflowAttempt: attempt.attempt]
+        Files.writeString(directory.resolve('tiered-batch-attempts.jsonl'), JsonOutput.toJson(event) + '\n',
             java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.APPEND)
+        if (!attempt.jobId || !attempt.backendAttempt) return
+        String key = "${attempt.jobId}:${attempt.backendAttempt}"
+        def prior = attempts[key] ?: [:]
+        def update = attempt.findAll { k, v -> v != null }
+        if (prior.status in ['FAILED', 'SUCCEEDED']) update.remove('status')
+        if (prior.retryDecision) update.remove('failure')
+        attempts[key] = prior + update
         if (System.currentTimeMillis() - lastSnapshot >= 5000L) {
             writeSummary(false)
             lastSnapshot = System.currentTimeMillis()
@@ -64,7 +73,7 @@ class BatchReport {
                 [(id): [market: values.first().market, instanceType: values.first().instanceType, attempts: values.size(),
                     estimatedCostUsd: costs ? costs.sum { it.estimatedCostUsd as BigDecimal } : null]]
             },
-            costModel: 'Linux compute at observed hourly rates, allocated by mean(requested vCPU / host vCPU, requested memory / host memory); excludes idle capacity, leader, storage, network, discounts and billing minimums',
+            costModel: 'Linux compute at observed hourly rates, allocated by mean(allocated or requested vCPU / host vCPU, allocated or requested memory / host memory); excludes idle capacity, leader, storage, network, discounts and billing minimums',
             tasks: rows.groupBy { it.taskKey }.collectEntries { key, values ->
                 def costs = values.findAll { it.estimatedCostUsd != null }
                 [(key): [attempts: values.size(), estimatedCostUsd: costs ? costs.sum { it.estimatedCostUsd as BigDecimal } : null]]
